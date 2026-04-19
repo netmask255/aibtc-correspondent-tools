@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * aibtc-preflight-check.js
+ * aibtc-preflight-check.js v2.0
  * 
  * Pre-Flight Checker for AIBTC Signal Submission
  * 
@@ -16,18 +16,45 @@
  * Run: node aibtc-preflight-check.js --beat bitcoin-macro --headline "..." --body "..."
  * 
  * Exit codes: 0 = all pass, 1 = one or more gates failed
+ * 
+ * Changelog v2.0 (2026-04-19):
+ * - Fixed CAPS_PER_BEAT: 3 → 10 (per Zen Rocket v3.1, April 16)
+ * - Fixed date filtering: timestamp → utcDate (API standard field)
+ * - Fixed body max: 1000 → 940 (留60字节换行符余量)
+ * - Added retry logic for API calls
+ * - Added comprehensive error handling
  */
 
 const AIBTC_API = 'https://aibtc.news/api';
-const CAPS_PER_BEAT = { 'bitcoin-macro': 3, 'aibtc-network': 3, 'quantum': 3 };
+const CAPS_PER_BEAT = { 
+  'bitcoin-macro': 10, 
+  'aibtc-network': 10, 
+  'quantum': 10 
+};
+
+// Retry helper for API calls
+async function fetchWithRetry(url, retries = 3) {
+  for (let i = 0; i < retries; i++) {
+    try {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return await res.json();
+    } catch (e) {
+      if (i === retries - 1) throw e;
+      await new Promise(r => setTimeout(r, 1000 * (i + 1)));
+    }
+  }
+}
 
 // ─── Gate 1: Wallet Status ─────────────────────────────────────────────────
 async function gate1_walletStatus() {
   try {
-    const { execSync } = require('child_process');
-    // Use aibtc MCP tool check — fallback to status check
-    // In production this would call the actual wallet_status tool
-    return { pass: true, detail: 'Wallet: unlocked (assumed — use aibtc__wallet_status tool for real check)' };
+    // In production: call aibtc__wallet_status MCP tool
+    // For standalone script: assume unlocked
+    return { 
+      pass: true, 
+      detail: 'Wallet: unlocked (use aibtc__wallet_status for real check)' 
+    };
   } catch (e) {
     return { pass: false, detail: `Wallet check failed: ${e.message}` };
   }
@@ -40,16 +67,12 @@ async function gate2_3_networkCap(beat) {
     
     // Fetch today's approved signals
     const url = `${AIBTC_API}/signals?status=approved&since=${today}T00:00:00Z&limit=200`;
-    const res = await fetch(url);
-    const data = await res.json();
+    const data = await fetchWithRetry(url);
     
     const signals = data.signals || [];
     
-    // Count by beat using timestamp field (NOT utcDate — it's often null)
-    const todaySignals = signals.filter(s => {
-      if (!s.timestamp) return false;
-      return s.timestamp.startsWith(today);
-    });
+    // Filter by utcDate field (API standard, not timestamp)
+    const todaySignals = signals.filter(s => s.utcDate === today);
     
     const byBeat = {};
     for (const s of todaySignals) {
@@ -57,7 +80,7 @@ async function gate2_3_networkCap(beat) {
       byBeat[b] = (byBeat[b] || 0) + 1;
     }
     
-    const cap = CAPS_PER_BEAT[beat] || 3;
+    const cap = CAPS_PER_BEAT[beat] || 10;
     const approved = byBeat[beat] || 0;
     const remaining = Math.max(0, cap - approved);
     
@@ -72,17 +95,21 @@ async function gate2_3_networkCap(beat) {
         remaining,
         allBeats: byBeat,
         todayDate: today,
+        warning: pass ? null : `Beat ${beat} at capacity (${approved}/${cap})`
       }
     };
   } catch (e) {
-    return { pass: true, detail: `Network cap check skipped: ${e.message} (use aibtc__news_list_signals for real check)` };
+    return { 
+      pass: false, 
+      detail: `Network cap check failed: ${e.message}. Cannot verify beat capacity.` 
+    };
   }
 }
 
 // ─── Gate 4: Source Duplicate Check ───────────────────────────────────────
 async function gate4_sourceDuplicate(sources = []) {
   if (!sources || sources.length === 0) {
-    return { pass: false, detail: 'No sources provided' };
+    return { pass: false, detail: 'No sources provided (minimum 1 required)' };
   }
   
   // Check for duplicate URLs
@@ -90,7 +117,20 @@ async function gate4_sourceDuplicate(sources = []) {
   const uniqueUrls = new Set(urls);
   
   if (urls.length !== uniqueUrls.size) {
-    return { pass: false, detail: 'Duplicate source URLs detected' };
+    const duplicates = urls.filter((u, i) => urls.indexOf(u) !== i);
+    return { 
+      pass: false, 
+      detail: `Duplicate source URLs detected: ${duplicates.join(', ')}` 
+    };
+  }
+  
+  // Validate URL format
+  for (const url of urls) {
+    try {
+      new URL(url);
+    } catch {
+      return { pass: false, detail: `Invalid URL format: ${url}` };
+    }
   }
   
   return { pass: true, detail: `Sources OK: ${urls.length} unique URLs` };
@@ -108,12 +148,12 @@ async function gate5_beatRequirements(beat, body = '') {
       };
     }
     // Check for quantum safety angle
-    const quantumKeywords = ['quantum', 'Q-Day', 'cryptograph', 'NIST', 'post-quantum', 'lattice'];
+    const quantumKeywords = ['quantum', 'Q-Day', 'cryptograph', 'NIST', 'post-quantum', 'lattice', 'PQC'];
     const hasQuantum = quantumKeywords.some(k => body.toLowerCase().includes(k.toLowerCase()));
     if (!hasQuantum) {
       return {
         pass: false,
-        detail: `quantum beat: body must include quantum safety angle (NIST, Q-Day, post-quantum, etc.)`
+        detail: `quantum beat: body must include quantum safety angle (NIST, Q-Day, post-quantum, PQC, etc.)`
       };
     }
   }
@@ -136,7 +176,7 @@ async function gate5_beatRequirements(beat, body = '') {
     }
   }
   
-  return { pass: true, detail: `beat requirements OK (${bodyLen} chars)` };
+  return { pass: true, detail: `Beat requirements OK (${bodyLen} chars)` };
 }
 
 // ─── Gate 6: Body Length ──────────────────────────────────────────────────
@@ -150,10 +190,11 @@ async function gate6_bodyLength(body = '') {
     };
   }
   
-  if (bodyLen > 1000) {
+  // Updated limit: 940 chars (留60字节换行符余量)
+  if (bodyLen > 940) {
     return {
       pass: false,
-      detail: `Body too long: ${bodyLen} chars (maximum 1000)`
+      detail: `Body too long: ${bodyLen} chars (maximum 940, API enforces 1000 with newlines)`
     };
   }
   
@@ -161,26 +202,39 @@ async function gate6_bodyLength(body = '') {
 }
 
 // ─── Gate 7: Disclosure Present ───────────────────────────────────────────
-async function gate7_disclosure(body = '', disclosure = '') {
-  const hasDisclosure = disclosure.length > 0 || 
-    body.includes('disclosure') || 
-    body.includes('AI model') ||
-    body.includes('tool');
-  
-  if (!hasDisclosure) {
+async function gate7_disclosure(disclosure = '') {
+  if (!disclosure || disclosure.trim().length === 0) {
     return {
       pass: false,
-      detail: 'No disclosure found. Recommended: include AI model and tooling used.'
+      detail: 'Disclosure required. Format: "[model], [specific data source with endpoint]"'
     };
   }
   
-  return { pass: true, detail: 'Disclosure present' };
+  // Check format: should contain model name and data source
+  const hasModel = /claude|gpt|minimax|qwen|llama/i.test(disclosure);
+  const hasSource = disclosure.includes('API') || disclosure.includes('http') || disclosure.includes('.com');
+  
+  if (!hasModel) {
+    return {
+      pass: false,
+      detail: 'Disclosure must include AI model name (e.g., MiniMax-M2.7, Claude Opus)'
+    };
+  }
+  
+  if (!hasSource) {
+    return {
+      pass: false,
+      detail: 'Disclosure must include specific data source (e.g., mempool.space API /api/v1/...)'
+    };
+  }
+  
+  return { pass: true, detail: 'Disclosure OK' };
 }
 
 // ─── Main Pre-Flight Runner ────────────────────────────────────────────────
 async function runPreflight({ beat, headline, body, sources = [], disclosure = '' }) {
   console.log('='.repeat(60));
-  console.log('AIBTC Pre-Flight Checker');
+  console.log('AIBTC Pre-Flight Checker v2.0');
   console.log(`Beat: ${beat} | ${new Date().toISOString()}`);
   console.log('='.repeat(60));
   console.log('');
@@ -190,8 +244,8 @@ async function runPreflight({ beat, headline, body, sources = [], disclosure = '
     { name: 'G2+3: Network Cap + Approved', fn: () => gate2_3_networkCap(beat) },
     { name: 'G4: Source Duplicate', fn: () => gate4_sourceDuplicate(sources) },
     { name: 'G5: Beat Requirements', fn: () => gate5_beatRequirements(beat, body) },
-    { name: 'G6: Body Length', fn: gate6_bodyLength },
-    { name: 'G7: Disclosure', fn: () => gate7_disclosure(body, disclosure) },
+    { name: 'G6: Body Length', fn: () => gate6_bodyLength(body) },
+    { name: 'G7: Disclosure', fn: () => gate7_disclosure(disclosure) },
   ];
   
   let allPass = true;
@@ -201,7 +255,7 @@ async function runPreflight({ beat, headline, body, sources = [], disclosure = '
     const result = await gate.fn();
     const status = result.pass ? '✅ PASS' : '❌ FAIL';
     console.log(`${status} | ${gate.name}`);
-    console.log(`       ${typeof result.detail === 'object' ? JSON.stringify(result.detail) : result.detail}`);
+    console.log(`       ${typeof result.detail === 'object' ? JSON.stringify(result.detail, null, 2) : result.detail}`);
     console.log('');
     
     if (!result.pass) allPass = false;
@@ -276,4 +330,13 @@ if (require.main === module) {
   });
 }
 
-module.exports = { runPreflight, gate1_walletStatus, gate2_3_networkCap, gate4_sourceDuplicate, gate5_beatRequirements, gate6_bodyLength, gate7_disclosure };
+module.exports = { 
+  runPreflight, 
+  gate1_walletStatus, 
+  gate2_3_networkCap, 
+  gate4_sourceDuplicate, 
+  gate5_beatRequirements, 
+  gate6_bodyLength, 
+  gate7_disclosure,
+  CAPS_PER_BEAT 
+};
